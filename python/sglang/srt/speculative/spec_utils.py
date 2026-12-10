@@ -905,6 +905,10 @@ _VERIFY_TRACK_INDICES: Optional[VerifyTrackIndices] = (
 )
 
 
+def _verify_track_indices() -> Optional[VerifyTrackIndices]:
+    return _VERIFY_TRACK_INDICES
+
+
 def prepare_mamba_track_for_verify(batch: ScheduleBatch) -> None:
     """Rebuild mamba track indices from reqs before a TARGET_VERIFY forward.
 
@@ -937,8 +941,9 @@ def prepare_mamba_track_for_verify(batch: ScheduleBatch) -> None:
             -1 if req.bidir_prefix_len >= 0 else req.kv.mamba_next_track_idx
             for req in batch.reqs
         ]
-    if track_positions is None and _VERIFY_TRACK_INDICES is not None:
-        _VERIFY_TRACK_INDICES.set_from_reqs(batch)
+    verify_track_indices = _verify_track_indices()
+    if track_positions is None and verify_track_indices is not None:
+        verify_track_indices.set_from_reqs(batch)
     else:
         set_mamba_track_indices_from_reqs(batch, track_positions)
     batch.mamba_track_mask = None

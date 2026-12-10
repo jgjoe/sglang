@@ -18,6 +18,7 @@
 
 #include <sgl_kernel/utils.cuh>  // For LaunchKernel, SGL_DEVICE
 
+#include <hip/hip_runtime.h>
 #include <tvm/ffi/container/tensor.h>
 
 #include <cstdint>
@@ -49,7 +50,7 @@ struct Params {
   const __bf16* q_rope;
   const uint8_t* kv;
   const int32_t* idx;
-  uint32_t kv_bytes;  // KV pool size; rows are addressed by a 32-bit buffer offset
+  int64_t kv_rows;  // KV pool row count; rows are addressed with 64-bit pointers
   __bf16* out;
   float* lse;
   int64_t sqn_t, sqn_h, sqr_t, sqr_h;  // element strides
@@ -61,7 +62,14 @@ struct Params {
   float* part_acc;
   float* part_m;
   float* part_l;
+  int32_t* barrier;  // kFusedCombine: [T, 32] int32 zero-in/zero-out per-row (arr, dep)
   int tiles_per_split;
+  // kDcpRemap: on-the-fly ragged -> all-gathered DCP KV slot remap (zero de-interleave)
+  const int32_t* dcp_kv_start;   // [T] request ragged KV start offset
+  const int32_t* dcp_slot_base;  // [T] request per-rank slot base
+  int dcp_mask;                  // dcp_size - 1 (power of 2)
+  int dcp_shift;                 // log2(dcp_size)
+  int dcp_num_slots;             // total slots per rank in gathered buffer
 };
 
 SGL_DEVICE bf16x8 cvt_fp8x8(intx2 v) {
@@ -106,7 +114,7 @@ SGL_DEVICE float xsum16(float x) {
 
 // kStages tiles of KV rows live in LDS; wave w fetches rows [8w, 8w + 8) of each tile with
 // LDS DMA (lanes 0..40 move one 16-B chunk each), addressed from wave-uniform indices.
-template <bool kSplit>
+template <bool kSplit, bool kFusedCombine = false, bool kDcpRemap = false>
 __global__ __launch_bounds__(kThreads) void sparse_mla_prefill_kernel(const Params p) {
   __shared__ __attribute__((aligned(16))) uint8_t s_kv[kStages][kTileBytes];
   __shared__ __attribute__((aligned(16))) float s_mask[kStages][kKeys];  // 0 or -inf per key
@@ -136,6 +144,8 @@ __global__ __launch_bounds__(kThreads) void sparse_mla_prefill_kernel(const Para
     ntiles = max(0, min(ntiles - j0, p.tiles_per_split));
   }
   const int32_t* idx_row = p.idx + static_cast<int64_t>(t) * p.topk;
+  const int dcp_kv_start = kDcpRemap ? __builtin_amdgcn_readfirstlane(p.dcp_kv_start[t]) : 0;
+  const int dcp_slot_base = kDcpRemap ? __builtin_amdgcn_readfirstlane(p.dcp_slot_base[t]) : 0;
 
   // Q^T as the QK B operand: col = head n, k = dims (g * 8 + j) of each 32-dim step.
   const bf16x8 zero8 = {};
@@ -161,8 +171,6 @@ __global__ __launch_bounds__(kThreads) void sparse_mla_prefill_kernel(const Para
     return k < p.topk ? v : -1;
   };
   // Invalid rows read through an empty descriptor: out-of-range buffer loads return zeros.
-  const __amdgpu_buffer_rsrc_t rsrc_kv =
-      __builtin_amdgcn_make_buffer_rsrc(const_cast<uint8_t*>(p.kv), 0, static_cast<int>(p.kv_bytes), kBufferConfig);
   const __amdgpu_buffer_rsrc_t rsrc_none =
       __builtin_amdgcn_make_buffer_rsrc(const_cast<uint8_t*>(p.kv), 0, 0, kBufferConfig);
   auto issue_kv = [&](int stage, int vidx) {
@@ -170,12 +178,21 @@ __global__ __launch_bounds__(kThreads) void sparse_mla_prefill_kernel(const Para
     if (l < kRowChunks) {
 #pragma unroll
       for (int r = 0; r < kRowsPerWave; ++r) {
-        const int id = __builtin_amdgcn_readlane(vidx, r);
+        int id = __builtin_amdgcn_readlane(vidx, r);
+        if constexpr (kDcpRemap) {
+          if (id >= 0) {
+            const int pos = id - dcp_kv_start;
+            id = pos >= 0 ? ((pos & p.dcp_mask) * p.dcp_num_slots + dcp_slot_base + (pos >> p.dcp_shift)) : -1;
+          }
+        }
         auto* dst = (__attribute__((address_space(3))) void*)&s_kv[stage][(kRowsPerWave * w + r) * kRow];
-        if (id >= 0)
-          __builtin_amdgcn_raw_ptr_buffer_load_lds(rsrc_kv, dst, 16, l * 16, id * kRow, 0, 0);
-        else
+        if (id >= 0 && static_cast<int64_t>(id) < p.kv_rows) {
+          const __amdgpu_buffer_rsrc_t rsrc_row = __builtin_amdgcn_make_buffer_rsrc(
+              const_cast<uint8_t*>(p.kv + static_cast<int64_t>(id) * kRow), 0, kRow, kBufferConfig);
+          __builtin_amdgcn_raw_ptr_buffer_load_lds(rsrc_row, dst, 16, l * 16, 0, 0, 0);
+        } else {
           __builtin_amdgcn_raw_ptr_buffer_load_lds(rsrc_none, dst, 16, l * 16, 0, 0, 0);
+        }
       }
     }
   };
@@ -302,19 +319,65 @@ __global__ __launch_bounds__(kThreads) void sparse_mla_prefill_kernel(const Para
   }
 
   const float l_tot = xsum16(xsum32(l_i));
-  if (!head_ok) return;
   if constexpr (kSplit) {
-    const int64_t ps = (static_cast<int64_t>(t) * gridDim.y + blockIdx.y) * p.H + n;
-    float* ap = p.part_acc + ps * kDv + w * 128 + g * 4;
+    if (head_ok) {
+      const int64_t ps = (static_cast<int64_t>(t) * gridDim.y + blockIdx.y) * p.H + n;
+      float* ap = p.part_acc + ps * kDv + w * 128 + g * 4;
 #pragma unroll
-    for (int nb = 0; nb < 8; ++nb)
-      *reinterpret_cast<floatx4*>(ap + nb * 16) = acc[nb];
-    if (w == 0 && g == 0) {
-      p.part_m[ps] = m_i;
-      p.part_l[ps] = l_tot;
+      for (int nb = 0; nb < 8; ++nb)
+        *reinterpret_cast<floatx4*>(ap + nb * 16) = acc[nb];
+      if (w == 0 && g == 0) {
+        p.part_m[ps] = m_i;
+        p.part_l[ps] = l_tot;
+      }
+    }
+    if constexpr (!kFusedCombine) return;
+    const uint32_t splits = static_cast<uint32_t>(gridDim.y);
+    const int s_id = static_cast<int>(blockIdx.y);
+    const int bslot = (splits <= 32u && (splits & (splits - 1u)) == 0u) ? __ffs(splits) : 0;
+    uint32_t* arr = reinterpret_cast<uint32_t*>(p.barrier + static_cast<int64_t>(t) * 32 + bslot);
+    __syncthreads();
+    if (tid == 0) {
+      const uint32_t prev = __hip_atomic_fetch_add(arr, 1u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+      const uint32_t target = (prev / splits + 1u) * splits;
+      while (static_cast<int32_t>(__hip_atomic_load(arr, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT) - target) < 0) {
+      }
+    }
+    __syncthreads();
+    // Each split CTA s_id combines head(s) h = s_id, s_id + splits, ... < p.H.
+    // All 256 threads participate, each owning 2 output dims [2*tid, 2*tid+1].
+    // After the ACQUIRE barrier above (which invalidates CU L1), regular loads
+    // read the 2-4 MB partials straight out of the 256 MB L2 cache.
+    const int d = tid * 2;
+    const int isplits = static_cast<int>(splits);
+    for (int h = s_id; h < p.H; h += isplits) {
+      const int64_t base = static_cast<int64_t>(t) * isplits * p.H + h;
+      float m = -INFINITY;
+      for (int s = 0; s < isplits; ++s) {
+        m = fmaxf(m, p.part_m[base + s * p.H]);
+      }
+      const float m_use = m == -INFINITY ? 0.0f : m;
+      float l_acc = 0.0f;
+      float o0 = 0.0f, o1 = 0.0f;
+      for (int s = 0; s < isplits; ++s) {
+        const int64_t ps = base + s * p.H;
+        const float scale = __builtin_amdgcn_exp2f(p.part_m[ps] - m_use);
+        l_acc += p.part_l[ps] * scale;
+        const float2 v = *reinterpret_cast<const float2*>(p.part_acc + ps * kDv + d);
+        o0 = fmaf(v.x, scale, o0);
+        o1 = fmaf(v.y, scale, o1);
+      }
+      const float inv = l_acc > 0.0f ? 1.0f / l_acc : 0.0f;
+      const bf16x2 r = {static_cast<__bf16>(o0 * inv), static_cast<__bf16>(o1 * inv)};
+      *reinterpret_cast<bf16x2*>(p.out + (static_cast<int64_t>(t) * p.H + h) * kDv + d) = r;
+      if (p.store_lse && tid == 0) {
+        p.lse[static_cast<int64_t>(t) * p.H + h] =
+            l_acc > 0.0f ? (m + log2f(l_acc)) * 0.6931471805599453f : -INFINITY;
+      }
     }
     return;
   }
+  if (!head_ok) return;
   const float inv = l_tot > 0.0f ? 1.0f / l_tot : 0.0f;
   __bf16* op = p.out + (static_cast<int64_t>(t) * p.H + n) * kDv + w * 128 + g * 4;
 #pragma unroll
@@ -363,6 +426,24 @@ __global__ __launch_bounds__(128) void sparse_mla_split_combine_kernel(const Par
     p.lse[static_cast<int64_t>(t) * p.H + n] = l > 0.0f ? (m + log2f(l)) * 0.6931471805599453f : -INFINITY;
 }
 
+template <bool kDcpRemap = false>
+inline bool fused_combine_resident_ok(int dev_id, int64_t total_blocks) {
+  int ncu = 0;
+  int bpsm = 0;
+  if (hipDeviceGetAttribute(&ncu, hipDeviceAttributeMultiprocessorCount, dev_id) != hipSuccess || ncu <= 0) {
+    return false;
+  }
+  if (hipOccupancyMaxActiveBlocksPerMultiprocessor(
+          &bpsm,
+          reinterpret_cast<const void*>(sparse_mla_prefill_kernel<true, true, kDcpRemap>),
+          kThreads,
+          0) != hipSuccess ||
+      bpsm <= 0) {
+    return false;
+  }
+  return total_blocks <= static_cast<int64_t>(ncu) * static_cast<int64_t>(bpsm);
+}
+
 }  // namespace sparse_mla_prefill_gfx950
 
 struct SparseMlaPrefillGfx950Kernel {
@@ -397,8 +478,7 @@ struct SparseMlaPrefillGfx950Kernel {
     p.q_rope = static_cast<const __bf16*>(q_rope.data_ptr());
     p.kv = static_cast<const uint8_t*>(kv.data_ptr());
     p.idx = static_cast<const int32_t*>(indices.data_ptr());
-    RuntimeCheck(kv.size(0) * k::kRow <= 0x7fffffffLL, "KV pool must fit a 31-bit buffer offset");
-    p.kv_bytes = static_cast<uint32_t>(kv.size(0) * k::kRow);
+    p.kv_rows = kv.size(0);
     p.out = static_cast<__bf16*>(out.data_ptr());
     p.lse = static_cast<float*>(lse.data_ptr());
     p.sqn_t = q_nope.stride(0);
@@ -449,8 +529,7 @@ struct SparseMlaPrefillGfx950Kernel {
     p.q_rope = static_cast<const __bf16*>(q_rope.data_ptr());
     p.kv = static_cast<const uint8_t*>(kv.data_ptr());
     p.idx = static_cast<const int32_t*>(indices.data_ptr());
-    RuntimeCheck(kv.size(0) * k::kRow <= 0x7fffffffLL, "KV pool must fit a 31-bit buffer offset");
-    p.kv_bytes = static_cast<uint32_t>(kv.size(0) * k::kRow);
+    p.kv_rows = kv.size(0);
     p.out = static_cast<__bf16*>(out.data_ptr());
     p.lse = static_cast<float*>(lse.data_ptr());
     p.sqn_t = q_nope.stride(0);
@@ -468,9 +547,297 @@ struct SparseMlaPrefillGfx950Kernel {
     p.part_l = p.part_m + T * splits * H;
     const DLDevice dev = q_nope.device();
     LaunchKernel(dim3(static_cast<uint32_t>(T), static_cast<uint32_t>(splits)), k::kThreads, dev)(
-        k::sparse_mla_prefill_kernel<true>, p);
+        k::sparse_mla_prefill_kernel<true, false>, p);
     LaunchKernel(static_cast<uint32_t>(T * H), 128, dev)(
         k::sparse_mla_split_combine_kernel, p, static_cast<int>(splits));
+  }
+
+  // Single-launch cooperative-combine split-KV attention when all T * splits CTAs
+  // are co-resident on the GPU; falls back seamlessly to the 2-launch path otherwise.
+  static void run_split_fused(
+      const tvm::ffi::TensorView q_nope,
+      const tvm::ffi::TensorView q_rope,
+      const tvm::ffi::TensorView kv,
+      const tvm::ffi::TensorView indices,
+      const tvm::ffi::TensorView out,
+      const tvm::ffi::TensorView lse,
+      const tvm::ffi::TensorView part_acc,
+      const tvm::ffi::TensorView part_ml,
+      const tvm::ffi::TensorView barrier,
+      const double sm_scale,
+      const int64_t store_lse,
+      const int64_t splits) {
+    using namespace host;
+    namespace k = sparse_mla_prefill_gfx950;
+    const int64_t T = q_nope.size(0);
+    const int64_t H = q_nope.size(1);
+    RuntimeCheck(H >= 1 && H <= 16, "1..16 heads");
+    RuntimeCheck(q_nope.size(2) == 512 && q_nope.stride(2) == 1, "q_nope [T, H, 512]");
+    RuntimeCheck(q_rope.size(2) == 64 && q_rope.stride(2) == 1, "q_rope [T, H, 64]");
+    RuntimeCheck(
+        q_nope.stride(0) % 8 == 0 && q_nope.stride(1) % 8 == 0 && q_rope.stride(0) % 8 == 0 &&
+            q_rope.stride(1) % 8 == 0,
+        "q strides must keep 16-B alignment");
+    RuntimeCheck(kv.size(-1) == k::kRow && kv.stride(0) == k::kRow, "kv [N, 656] bytes");
+    RuntimeCheck(indices.size(0) == T && indices.stride(1) == 1 && indices.stride(0) == indices.size(1), "indices");
+    RuntimeCheck(indices.size(1) >= 1, "topk must be at least 1");
+    RuntimeCheck(out.stride(1) == 512 && out.stride(0) == H * 512 && lse.stride(0) == H, "out / lse dense");
+    RuntimeCheck(splits >= 1, "at least one split");
+    RuntimeCheck(part_acc.numel() >= T * splits * H * 512 && part_ml.numel() >= 2 * T * splits * H, "workspace");
+    RuntimeCheck(barrier.numel() >= T * 32, "barrier workspace");
+    if (T == 0) return;
+    k::Params p{};
+    p.q_nope = static_cast<const __bf16*>(q_nope.data_ptr());
+    p.q_rope = static_cast<const __bf16*>(q_rope.data_ptr());
+    p.kv = static_cast<const uint8_t*>(kv.data_ptr());
+    p.idx = static_cast<const int32_t*>(indices.data_ptr());
+    p.kv_rows = kv.size(0);
+    p.out = static_cast<__bf16*>(out.data_ptr());
+    p.lse = static_cast<float*>(lse.data_ptr());
+    p.sqn_t = q_nope.stride(0);
+    p.sqn_h = q_nope.stride(1);
+    p.sqr_t = q_rope.stride(0);
+    p.sqr_h = q_rope.stride(1);
+    p.H = static_cast<int>(H);
+    p.topk = static_cast<int>(indices.size(1));
+    p.qk_scale = static_cast<float>(sm_scale * 1.4426950408889634);
+    p.store_lse = static_cast<int>(store_lse);
+    const DLDevice dev = q_nope.device();
+    if (splits == 1) {
+      LaunchKernel(static_cast<uint32_t>(T), k::kThreads, dev)(k::sparse_mla_prefill_kernel<false, false>, p);
+      return;
+    }
+    const int ntiles = (p.topk + k::kKeys - 1) / k::kKeys;
+    p.tiles_per_split = (ntiles + static_cast<int>(splits) - 1) / static_cast<int>(splits);
+    p.part_acc = static_cast<float*>(part_acc.data_ptr());
+    p.part_m = static_cast<float*>(part_ml.data_ptr());
+    p.part_l = p.part_m + T * splits * H;
+    p.barrier = static_cast<int32_t*>(barrier.data_ptr());
+    if (k::fused_combine_resident_ok<false>(dev.device_id, T * splits)) {
+      LaunchKernel(dim3(static_cast<uint32_t>(T), static_cast<uint32_t>(splits)), k::kThreads, dev)(
+          k::sparse_mla_prefill_kernel<true, true, false>, p);
+    } else {
+      LaunchKernel(dim3(static_cast<uint32_t>(T), static_cast<uint32_t>(splits)), k::kThreads, dev)(
+          k::sparse_mla_prefill_kernel<true, false, false>, p);
+      LaunchKernel(static_cast<uint32_t>(T * H), 128, dev)(
+          k::sparse_mla_split_combine_kernel, p, static_cast<int>(splits));
+    }
+  }
+
+  static void run_dcp_remap(
+      const tvm::ffi::TensorView q_nope,
+      const tvm::ffi::TensorView q_rope,
+      const tvm::ffi::TensorView kv,
+      const tvm::ffi::TensorView indices,
+      const tvm::ffi::TensorView out,
+      const tvm::ffi::TensorView lse,
+      const tvm::ffi::TensorView dcp_kv_start,
+      const tvm::ffi::TensorView dcp_slot_base,
+      const double sm_scale,
+      const int64_t store_lse,
+      const int64_t dcp_mask,
+      const int64_t dcp_shift,
+      const int64_t dcp_num_slots) {
+    using namespace host;
+    namespace k = sparse_mla_prefill_gfx950;
+    const int64_t T = q_nope.size(0);
+    const int64_t H = q_nope.size(1);
+    RuntimeCheck(H >= 1 && H <= 16, "1..16 heads");
+    RuntimeCheck(q_nope.size(2) == 512 && q_nope.stride(2) == 1, "q_nope [T, H, 512]");
+    RuntimeCheck(q_rope.size(2) == 64 && q_rope.stride(2) == 1, "q_rope [T, H, 64]");
+    RuntimeCheck(
+        q_nope.stride(0) % 8 == 0 && q_nope.stride(1) % 8 == 0 && q_rope.stride(0) % 8 == 0 &&
+            q_rope.stride(1) % 8 == 0,
+        "q strides must keep 16-B alignment");
+    RuntimeCheck(kv.size(-1) == k::kRow && kv.stride(0) == k::kRow, "kv [N, 656] bytes");
+    RuntimeCheck(indices.size(0) == T && indices.stride(1) == 1 && indices.stride(0) == indices.size(1), "indices");
+    RuntimeCheck(indices.size(1) >= 1, "topk must be at least 1");
+    RuntimeCheck(out.stride(1) == 512 && out.stride(0) == H * 512 && lse.stride(0) == H, "out / lse dense");
+    RuntimeCheck(
+        dcp_kv_start.size(0) >= T && dcp_slot_base.size(0) >= T && dcp_kv_start.is_contiguous() &&
+            dcp_slot_base.is_contiguous(),
+        "dcp remap tables [T] int32");
+    if (T == 0) return;
+    k::Params p{};
+    p.q_nope = static_cast<const __bf16*>(q_nope.data_ptr());
+    p.q_rope = static_cast<const __bf16*>(q_rope.data_ptr());
+    p.kv = static_cast<const uint8_t*>(kv.data_ptr());
+    p.idx = static_cast<const int32_t*>(indices.data_ptr());
+    p.kv_rows = kv.size(0);
+    p.out = static_cast<__bf16*>(out.data_ptr());
+    p.lse = static_cast<float*>(lse.data_ptr());
+    p.sqn_t = q_nope.stride(0);
+    p.sqn_h = q_nope.stride(1);
+    p.sqr_t = q_rope.stride(0);
+    p.sqr_h = q_rope.stride(1);
+    p.H = static_cast<int>(H);
+    p.topk = static_cast<int>(indices.size(1));
+    p.qk_scale = static_cast<float>(sm_scale * 1.4426950408889634);
+    p.store_lse = static_cast<int>(store_lse);
+    p.dcp_kv_start = static_cast<const int32_t*>(dcp_kv_start.data_ptr());
+    p.dcp_slot_base = static_cast<const int32_t*>(dcp_slot_base.data_ptr());
+    p.dcp_mask = static_cast<int>(dcp_mask);
+    p.dcp_shift = static_cast<int>(dcp_shift);
+    p.dcp_num_slots = static_cast<int>(dcp_num_slots);
+    LaunchKernel(static_cast<uint32_t>(T), k::kThreads, q_nope.device())(
+        k::sparse_mla_prefill_kernel<false, false, true>, p);
+  }
+
+  static void run_split_dcp_remap(
+      const tvm::ffi::TensorView q_nope,
+      const tvm::ffi::TensorView q_rope,
+      const tvm::ffi::TensorView kv,
+      const tvm::ffi::TensorView indices,
+      const tvm::ffi::TensorView out,
+      const tvm::ffi::TensorView lse,
+      const tvm::ffi::TensorView part_acc,
+      const tvm::ffi::TensorView part_ml,
+      const tvm::ffi::TensorView dcp_kv_start,
+      const tvm::ffi::TensorView dcp_slot_base,
+      const double sm_scale,
+      const int64_t store_lse,
+      const int64_t splits,
+      const int64_t dcp_mask,
+      const int64_t dcp_shift,
+      const int64_t dcp_num_slots) {
+    using namespace host;
+    namespace k = sparse_mla_prefill_gfx950;
+    const int64_t T = q_nope.size(0);
+    const int64_t H = q_nope.size(1);
+    RuntimeCheck(H >= 1 && H <= 16, "1..16 heads");
+    RuntimeCheck(q_nope.size(2) == 512 && q_nope.stride(2) == 1, "q_nope [T, H, 512]");
+    RuntimeCheck(q_rope.size(2) == 64 && q_rope.stride(2) == 1, "q_rope [T, H, 64]");
+    RuntimeCheck(
+        q_nope.stride(0) % 8 == 0 && q_nope.stride(1) % 8 == 0 && q_rope.stride(0) % 8 == 0 &&
+            q_rope.stride(1) % 8 == 0,
+        "q strides must keep 16-B alignment");
+    RuntimeCheck(kv.size(-1) == k::kRow && kv.stride(0) == k::kRow, "kv [N, 656] bytes");
+    RuntimeCheck(indices.size(0) == T && indices.stride(1) == 1 && indices.stride(0) == indices.size(1), "indices");
+    RuntimeCheck(indices.size(1) >= 1, "topk must be at least 1");
+    RuntimeCheck(out.stride(1) == 512 && out.stride(0) == H * 512 && lse.stride(0) == H, "out / lse dense");
+    RuntimeCheck(splits >= 1, "at least one split");
+    RuntimeCheck(part_acc.numel() >= T * splits * H * 512 && part_ml.numel() >= 2 * T * splits * H, "workspace");
+    RuntimeCheck(
+        dcp_kv_start.size(0) >= T && dcp_slot_base.size(0) >= T && dcp_kv_start.is_contiguous() &&
+            dcp_slot_base.is_contiguous(),
+        "dcp remap tables [T] int32");
+    if (T == 0) return;
+    k::Params p{};
+    p.q_nope = static_cast<const __bf16*>(q_nope.data_ptr());
+    p.q_rope = static_cast<const __bf16*>(q_rope.data_ptr());
+    p.kv = static_cast<const uint8_t*>(kv.data_ptr());
+    p.idx = static_cast<const int32_t*>(indices.data_ptr());
+    p.kv_rows = kv.size(0);
+    p.out = static_cast<__bf16*>(out.data_ptr());
+    p.lse = static_cast<float*>(lse.data_ptr());
+    p.sqn_t = q_nope.stride(0);
+    p.sqn_h = q_nope.stride(1);
+    p.sqr_t = q_rope.stride(0);
+    p.sqr_h = q_rope.stride(1);
+    p.H = static_cast<int>(H);
+    p.topk = static_cast<int>(indices.size(1));
+    p.qk_scale = static_cast<float>(sm_scale * 1.4426950408889634);
+    p.store_lse = static_cast<int>(store_lse);
+    const int ntiles = (p.topk + k::kKeys - 1) / k::kKeys;
+    p.tiles_per_split = (ntiles + static_cast<int>(splits) - 1) / static_cast<int>(splits);
+    p.part_acc = static_cast<float*>(part_acc.data_ptr());
+    p.part_m = static_cast<float*>(part_ml.data_ptr());
+    p.part_l = p.part_m + T * splits * H;
+    p.dcp_kv_start = static_cast<const int32_t*>(dcp_kv_start.data_ptr());
+    p.dcp_slot_base = static_cast<const int32_t*>(dcp_slot_base.data_ptr());
+    p.dcp_mask = static_cast<int>(dcp_mask);
+    p.dcp_shift = static_cast<int>(dcp_shift);
+    p.dcp_num_slots = static_cast<int>(dcp_num_slots);
+    const DLDevice dev = q_nope.device();
+    LaunchKernel(dim3(static_cast<uint32_t>(T), static_cast<uint32_t>(splits)), k::kThreads, dev)(
+        k::sparse_mla_prefill_kernel<true, false, true>, p);
+    LaunchKernel(static_cast<uint32_t>(T * H), 128, dev)(
+        k::sparse_mla_split_combine_kernel, p, static_cast<int>(splits));
+  }
+
+  static void run_split_fused_dcp_remap(
+      const tvm::ffi::TensorView q_nope,
+      const tvm::ffi::TensorView q_rope,
+      const tvm::ffi::TensorView kv,
+      const tvm::ffi::TensorView indices,
+      const tvm::ffi::TensorView out,
+      const tvm::ffi::TensorView lse,
+      const tvm::ffi::TensorView part_acc,
+      const tvm::ffi::TensorView part_ml,
+      const tvm::ffi::TensorView barrier,
+      const tvm::ffi::TensorView dcp_kv_start,
+      const tvm::ffi::TensorView dcp_slot_base,
+      const double sm_scale,
+      const int64_t store_lse,
+      const int64_t splits,
+      const int64_t dcp_mask,
+      const int64_t dcp_shift,
+      const int64_t dcp_num_slots) {
+    using namespace host;
+    namespace k = sparse_mla_prefill_gfx950;
+    const int64_t T = q_nope.size(0);
+    const int64_t H = q_nope.size(1);
+    RuntimeCheck(H >= 1 && H <= 16, "1..16 heads");
+    RuntimeCheck(q_nope.size(2) == 512 && q_nope.stride(2) == 1, "q_nope [T, H, 512]");
+    RuntimeCheck(q_rope.size(2) == 64 && q_rope.stride(2) == 1, "q_rope [T, H, 64]");
+    RuntimeCheck(
+        q_nope.stride(0) % 8 == 0 && q_nope.stride(1) % 8 == 0 && q_rope.stride(0) % 8 == 0 &&
+            q_rope.stride(1) % 8 == 0,
+        "q strides must keep 16-B alignment");
+    RuntimeCheck(kv.size(-1) == k::kRow && kv.stride(0) == k::kRow, "kv [N, 656] bytes");
+    RuntimeCheck(indices.size(0) == T && indices.stride(1) == 1 && indices.stride(0) == indices.size(1), "indices");
+    RuntimeCheck(indices.size(1) >= 1, "topk must be at least 1");
+    RuntimeCheck(out.stride(1) == 512 && out.stride(0) == H * 512 && lse.stride(0) == H, "out / lse dense");
+    RuntimeCheck(splits >= 1, "at least one split");
+    RuntimeCheck(part_acc.numel() >= T * splits * H * 512 && part_ml.numel() >= 2 * T * splits * H, "workspace");
+    RuntimeCheck(barrier.numel() >= T * 32, "barrier workspace");
+    RuntimeCheck(
+        dcp_kv_start.size(0) >= T && dcp_slot_base.size(0) >= T && dcp_kv_start.is_contiguous() &&
+            dcp_slot_base.is_contiguous(),
+        "dcp remap tables [T] int32");
+    if (T == 0) return;
+    k::Params p{};
+    p.q_nope = static_cast<const __bf16*>(q_nope.data_ptr());
+    p.q_rope = static_cast<const __bf16*>(q_rope.data_ptr());
+    p.kv = static_cast<const uint8_t*>(kv.data_ptr());
+    p.idx = static_cast<const int32_t*>(indices.data_ptr());
+    p.kv_rows = kv.size(0);
+    p.out = static_cast<__bf16*>(out.data_ptr());
+    p.lse = static_cast<float*>(lse.data_ptr());
+    p.sqn_t = q_nope.stride(0);
+    p.sqn_h = q_nope.stride(1);
+    p.sqr_t = q_rope.stride(0);
+    p.sqr_h = q_rope.stride(1);
+    p.H = static_cast<int>(H);
+    p.topk = static_cast<int>(indices.size(1));
+    p.qk_scale = static_cast<float>(sm_scale * 1.4426950408889634);
+    p.store_lse = static_cast<int>(store_lse);
+    p.dcp_kv_start = static_cast<const int32_t*>(dcp_kv_start.data_ptr());
+    p.dcp_slot_base = static_cast<const int32_t*>(dcp_slot_base.data_ptr());
+    p.dcp_mask = static_cast<int>(dcp_mask);
+    p.dcp_shift = static_cast<int>(dcp_shift);
+    p.dcp_num_slots = static_cast<int>(dcp_num_slots);
+    const DLDevice dev = q_nope.device();
+    if (splits == 1) {
+      LaunchKernel(static_cast<uint32_t>(T), k::kThreads, dev)(
+          k::sparse_mla_prefill_kernel<false, false, true>, p);
+      return;
+    }
+    const int ntiles = (p.topk + k::kKeys - 1) / k::kKeys;
+    p.tiles_per_split = (ntiles + static_cast<int>(splits) - 1) / static_cast<int>(splits);
+    p.part_acc = static_cast<float*>(part_acc.data_ptr());
+    p.part_m = static_cast<float*>(part_ml.data_ptr());
+    p.part_l = p.part_m + T * splits * H;
+    p.barrier = static_cast<int32_t*>(barrier.data_ptr());
+    if (k::fused_combine_resident_ok<true>(dev.device_id, T * splits)) {
+      LaunchKernel(dim3(static_cast<uint32_t>(T), static_cast<uint32_t>(splits)), k::kThreads, dev)(
+          k::sparse_mla_prefill_kernel<true, true, true>, p);
+    } else {
+      LaunchKernel(dim3(static_cast<uint32_t>(T), static_cast<uint32_t>(splits)), k::kThreads, dev)(
+          k::sparse_mla_prefill_kernel<true, false, true>, p);
+      LaunchKernel(static_cast<uint32_t>(T * H), 128, dev)(
+          k::sparse_mla_split_combine_kernel, p, static_cast<int>(splits));
+    }
   }
 };
 

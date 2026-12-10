@@ -54,9 +54,11 @@ from sglang.kernels.ops.kvcache.mla_buffer import (
     set_mla_kv_buffer_triton_fp8_quant,
     set_mla_kv_scale_buffer_triton,
 )
+from sglang.kernels.ops.kvcache.paged_rows import paged_layout
 from sglang.kernels.ops.quantization.dsa_quant_k_cache import (
     quantize_k_cache,
     quantize_k_cache_separate,
+    quantize_k_cache_store,
 )
 from sglang.kernels.ops.quantization.fp8_kernel import (
     fp8_dtype,
@@ -2074,6 +2076,36 @@ def layer_window_locs(
         return None
     sub_pool = pool.layer_router.route(layer_id).sub_pool
     return {getattr(sub_pool, "value", sub_pool): ids}
+
+
+_deferred_dsa_kv_stores: Optional[List[dict]] = None
+
+
+@contextmanager
+def defer_dsa_kv_store():
+    """Inside, the fp8_ds_mla one-launch KV store (quantize_k_cache_store) is
+    recorded instead of launched; a later kernel may take a record
+    (take_deferred_dsa_kv_store) and write it with its own launch. Records left
+    at exit are launched then, so every store lands before the block ends."""
+    global _deferred_dsa_kv_stores
+    assert _deferred_dsa_kv_stores is None, "defer_dsa_kv_store is not re-entrant"
+    pending: List[dict] = []
+    _deferred_dsa_kv_stores = pending
+    try:
+        yield pending
+    finally:
+        _deferred_dsa_kv_stores = None
+        for store in pending:
+            quantize_k_cache_store(**store)
+        pending.clear()
+
+
+def take_deferred_dsa_kv_store() -> Optional[dict]:
+    """The one deferred DSA KV store, removed from the pending list, or None."""
+    pending = _deferred_dsa_kv_stores
+    if pending is None or len(pending) != 1:
+        return None
+    return pending.pop()
 
 
 def unwrap_write_loc(loc_info):
@@ -5117,6 +5149,8 @@ class MLATokenToKVPool(KVCache, MLAKVView):
     # fp8_ds_mla tile scales rounded up to powers of two (Kimi-K3.1)
     kv_scale_ue8m0 = False
     fp8_cast_on_write = False
+    # class default: unit tests build pools without __init__
+    rocm_fp8_cast_on_write = False
 
     def __init__(
         self,
@@ -5149,6 +5183,16 @@ class MLATokenToKVPool(KVCache, MLAKVView):
         self.qk_rope_head_dim = qk_rope_head_dim
         self.use_dsa = use_dsa
         self.dcp_replicated = dcp_replicated
+        # SGLANG_OPT_DFLASH_DRAFT_KV_FP8_CAST_ON_WRITE: a non-DSA raw-fp8 pool (the
+        # DFLASH draft KV) casts bf16 rows to fp8 inside the write kernel.
+        # Out-of-range values saturate there, where the torch cast ahead of the
+        # scatter writes NaN.
+        self.rocm_fp8_cast_on_write = (
+            is_hip()
+            and not use_dsa
+            and dtype in (torch.float8_e4m3fn, torch.float8_e4m3fnuz)
+            and envs.SGLANG_OPT_DFLASH_DRAFT_KV_FP8_CAST_ON_WRITE.get()
+        )
         self.dsa_kv_cache_store_fp8 = (
             use_dsa
             and dtype == torch.float8_e4m3fn
@@ -5358,6 +5402,27 @@ class MLATokenToKVPool(KVCache, MLAKVView):
             "door means an attention backend took a write path that never "
             "declared which loc space it emits."
         )
+        dst = self.kv_buffer[layer_id - self.start_layer]
+        if (
+            self.rocm_fp8_cast_on_write
+            and cache_k.dtype == torch.bfloat16
+            and cache_k.shape[-1] == self.kv_lora_rank + self.qk_rope_head_dim
+            and self.qk_rope_head_dim > 0
+            and cache_k.stride(-1) == 1
+            and paged_layout(dst) is None
+            and not get_parallel().dcp_enabled
+        ):
+            # reserved_skip_index=-1: the index_put this replaces writes slot 0 too
+            rows = cache_k.reshape(cache_k.shape[0], -1)
+            set_mla_kv_buffer_triton_fp8_quant(
+                dst,
+                loc,
+                rows[:, : self.kv_lora_rank],
+                rows[:, self.kv_lora_rank :],
+                self.dtype,
+                reserved_skip_index=-1,
+            )
+            return
         if cache_k.dtype != self.dtype:
             cache_k = cache_k.to(self.dtype)
 
@@ -5397,6 +5462,33 @@ class MLATokenToKVPool(KVCache, MLAKVView):
                 dcp_world_size=self._write_loc_dcp_span,
                 dcp_rank=get_parallel().attn_dcp_rank,
             )
+        elif (
+            self.dsa_kv_cache_store_fp8
+            and _is_hip
+            and cache_k_nope.dtype == torch.bfloat16
+            and (
+                cache_k_rope is None
+                or cache_k_rope.numel() == 0
+                or cache_k_rope.dtype == torch.bfloat16
+            )
+        ):
+            # quantize_k_cache_separate + the row scatter as one launch
+            world = self._write_loc_dcp_span
+            store = dict(
+                kv_buffer=dst_buffer,
+                loc=loc,
+                k_nope=cache_k_nope,
+                k_rope=cache_k_rope,
+                scale_ue8m0=self.kv_scale_ue8m0,
+                dcp_world_size=world,
+                dcp_rank=get_parallel().attn_dcp_rank if world > 1 else 0,
+            )
+            if _deferred_dsa_kv_stores is not None:
+                # a later launch (the DSA indexer front) takes it; see
+                # defer_dsa_kv_store
+                _deferred_dsa_kv_stores.append(store)
+            else:
+                quantize_k_cache_store(**store)
         elif self.dsa_kv_cache_store_fp8:
             # OPTIMIZATION: Quantize k_nope and k_rope separately to avoid concat overhead
             # This also enables reuse of set_mla_kv_buffer_triton two-tensor write path
@@ -5425,6 +5517,25 @@ class MLATokenToKVPool(KVCache, MLAKVView):
                 cache_k_rope,
                 dcp_world_size=world,
                 dcp_rank=rank,
+            )
+        elif (
+            self.rocm_fp8_cast_on_write
+            and cache_k_nope.dtype == torch.bfloat16
+            and cache_k_rope is not None
+            and cache_k_rope.dtype == torch.bfloat16
+            and cache_k_rope.numel() > 0
+            # the cast kernel addresses packed rows only
+            and paged_layout(dst_buffer) is None
+        ):
+            world = self._write_loc_dcp_span
+            set_mla_kv_buffer_triton_fp8_quant(
+                dst_buffer,
+                loc,
+                cache_k_nope,
+                cache_k_rope,
+                self.dtype,
+                dcp_world_size=world,
+                dcp_rank=get_parallel().attn_dcp_rank if world > 1 else 0,
             )
         else:
             if cache_k_nope.dtype != self.dtype:
@@ -5852,9 +5963,10 @@ class DSATokenToKVPool(MLATokenToKVPool):
             check_pool(dcp_replicated, index_kpool, physical_page_size)
         if _is_hip:
             if aiter_can_use_preshuffle_paged_mqa():
-                assert physical_page_size % 16 == 0, (
-                    f"HIP preshuffle requires page_size to be a multiple of 16, got {physical_page_size}"
-                )
+                if not self.index_k_fp4:
+                    assert physical_page_size % 16 == 0, (
+                        f"HIP preshuffle requires page_size to be a multiple of 16, got {physical_page_size}"
+                    )
             else:
                 assert physical_page_size == 1, (
                     f"HIP legacy DSA path requires page_size == 1, got {physical_page_size}"

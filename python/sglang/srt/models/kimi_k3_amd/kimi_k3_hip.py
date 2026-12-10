@@ -55,11 +55,54 @@ def aggregate_stream_hip(
     nvb: int,
     score_proj: ReplicatedLinear,
     score_norm: RMSNorm,
+    aux_keep_indices: Optional[torch.Tensor] = None,
+    aux_keep_cpu: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     """aggregate_stream of ``bank``'s stream on every row. Off a stream the row-sharded
     MoE tail left on this rank's rows, it aggregates those bank rows and gathers the
-    mixture, keeping the bank sharded."""
+    mixture, keeping the bank sharded. When ``aux_keep_indices``/``aux_keep_cpu`` are
+    provided (DFlash ring-window trim), aggregates and communicates only those rows."""
     rows = _bank_rows(bank, hidden_states)
+    if (
+        rows is not None
+        and aux_keep_cpu is not None
+        and 0 < aux_keep_cpu.numel() < bank.block_residual.shape[0]
+    ):
+        from sglang.srt.runtime_context import get_parallel
+
+        start, stop = rows.start, rows.stop
+        sel_pos = torch.nonzero(
+            (aux_keep_cpu >= start) & (aux_keep_cpu < stop), as_tuple=False
+        ).squeeze(-1)
+        out = hidden_states.new_zeros(
+            (int(aux_keep_cpu.numel()), hidden_states.shape[1])
+        )
+        if sel_pos.numel() > 0:
+            local_idx = (aux_keep_cpu[sel_pos] - start).to(
+                device=hidden_states.device, non_blocking=True
+            )
+            dst_idx = sel_pos.to(device=hidden_states.device, non_blocking=True)
+            mixed_sub = aggregate_stream(
+                hidden_states.index_select(0, local_idx),
+                bank.block_residual[rows].index_select(0, local_idx),
+                nvb,
+                score_proj,
+                score_norm,
+            )
+            out.index_copy_(0, dst_idx, mixed_sub)
+        return get_parallel().attn_tp_group.all_reduce(out)
+    if (
+        rows is None
+        and aux_keep_indices is not None
+        and 0 < aux_keep_indices.numel() < hidden_states.shape[0]
+    ):
+        return aggregate_stream(
+            hidden_states.index_select(0, aux_keep_indices),
+            bank.block_residual.index_select(0, aux_keep_indices),
+            nvb,
+            score_proj,
+            score_norm,
+        )
     mixed = aggregate_stream(
         hidden_states,
         bank.block_residual if rows is None else bank.block_residual[rows],
